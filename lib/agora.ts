@@ -5,10 +5,12 @@ import { supabase } from './supabase';
 
 const APP_ID = process.env.EXPO_PUBLIC_AGORA_APP_ID ?? '';
 
-// The auctioneer always joins as this uid; viewers only play this uid's stream.
+// The auctioneer joins as HOST_UID; a separate phone camera joins as CAMERA_UID.
+// Viewers only play these two streams.
 export const HOST_UID = 1;
+export const CAMERA_UID = 2;
 
-export async function getAgoraToken(channel: string, role: 'publisher' | 'subscriber'): Promise<{ token: string; appId: string; uid: number }> {
+export async function getAgoraToken(channel: string, role: 'publisher' | 'camera' | 'subscriber'):Promise<{ token: string; appId: string; uid: number }> {
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) throw new Error('Must be logged in');
 

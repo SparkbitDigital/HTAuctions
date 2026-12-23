@@ -9,10 +9,12 @@ import { RtcTokenBuilder, RtcRole } from 'https://esm.sh/agora-token@2.0.4';
 const APP_ID = Deno.env.get('AGORA_APP_ID') ?? '';
 const APP_CERTIFICATE = Deno.env.get('AGORA_APP_CERTIFICATE') ?? '';
 
-// The auctioneer always joins with this uid; viewers only ever play this uid's
-// stream, so nobody else can pose as the broadcast. Viewers get a random uid
-// bound into their token.
+// The auctioneer (laptop, or a single all-in-one device) joins as HOST_UID. A
+// separate phone filming the lots joins as CAMERA_UID. Viewers only ever play
+// these two, and only admins can get a token for either, so nobody else can pose
+// as the broadcast. Viewers get a random uid bound into their token.
 const HOST_UID = 1;
+const CAMERA_UID = 2;
 // agora-token takes seconds from now (not an absolute timestamp). The client
 // renews before expiry, so this only needs to outlast a long auction day.
 const TOKEN_TTL_SECONDS = 6 * 60 * 60;
@@ -47,7 +49,8 @@ serve(async (req) => {
     const { channel, role } = await req.json();
     if (!channel) throw new Error('channel is required');
 
-    const wantsHost = role === 'publisher';
+    const wantsCamera = role === 'camera';
+    const wantsHost = role === 'publisher' || wantsCamera;
     if (wantsHost) {
       const { data: profile } = await supabase.from('users').select('role').eq('id', user.id).maybeSingle();
       if (profile?.role !== 'auctioneer' && profile?.role !== 'super_admin') {
@@ -55,7 +58,7 @@ serve(async (req) => {
       }
     }
 
-    const uid = wantsHost ? HOST_UID : viewerUid();
+    const uid = wantsCamera ? CAMERA_UID : wantsHost ? HOST_UID : viewerUid();
     const token = RtcTokenBuilder.buildTokenWithUid(
       APP_ID,
       APP_CERTIFICATE,

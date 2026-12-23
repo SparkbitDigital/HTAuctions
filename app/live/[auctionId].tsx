@@ -6,7 +6,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { supabase } from '../../lib/supabase';
 import { useAuthStore } from '../../lib/auth-store';
 import { Colors } from '../../lib/theme';
-import { getAgoraToken, markSessionLive, markSessionEnded, HOST_UID } from '../../lib/agora';
+import { getAgoraToken, markSessionLive, markSessionEnded, HOST_UID, CAMERA_UID } from '../../lib/agora';
 import { formatZAR } from '../../components/LotCard';
 import { confirmAsync } from '../../lib/admin-utils';
 import { C, PhotoViewer, LotGallery, BidPanel, BidHistory, LotsList, LotGrid, SourceTag, isRoom, bidderName, type LiveLot, type LiveBid } from '../../components/LiveViewerParts';
@@ -17,6 +17,13 @@ const VIDEO_ID = 'agora-video';
 type AgoraClient = any;
 type AgoraTrack = any;
 type Device = { deviceId: string; label: string };
+// What an admin's device does in the live room.
+type HostMode = 'desk' | 'camera' | 'solo';
+const HOST_MODES: { id: HostMode; title: string; hint: string }[] = [
+  { id: 'desk', title: 'Laptop: auction desk', hint: 'Microphone and all the auction buttons' },
+  { id: 'camera', title: 'Phone: camera', hint: 'Picture only, from the back camera' },
+  { id: 'solo', title: 'One device does it all', hint: 'Camera, microphone and buttons together' },
+];
 
 function friendlyMediaError(raw: string): string {
   if (raw.includes('PERMISSION_DENIED') || raw.includes('NotAllowedError')) {
@@ -58,6 +65,7 @@ export default function LiveRoom() {
   const camTrackRef = useRef<AgoraTrack>(null);
   const remoteAudioRef = useRef<Set<any>>(new Set());
   const remoteVideoRef = useRef<AgoraTrack>(null);
+  const remoteVideosRef = useRef<Map<number, AgoraTrack>>(new Map()); // picture per publisher uid
 
   // Agora's track.close() doesn't always stop the underlying native
   // MediaStreamTrack reliably — stop it directly so the browser/OS
@@ -76,7 +84,19 @@ export default function LiveRoom() {
     remoteAudioRef.current.clear();
     try { remoteVideoRef.current?.stop(); } catch {}
     remoteVideoRef.current = null;
+    remoteVideosRef.current.clear();
     setRemoteVideoOn(false);
+  }
+
+  // The phone camera wins over the auctioneer device's own camera when both send a picture.
+  function showRemoteVideo() {
+    const next = remoteVideosRef.current.get(CAMERA_UID) ?? remoteVideosRef.current.get(HOST_UID) ?? null;
+    if (next !== remoteVideoRef.current) {
+      try { remoteVideoRef.current?.stop(); } catch {}
+      remoteVideoRef.current = next;
+      next?.play(VIDEO_ID, { fit: 'contain' });
+    }
+    setRemoteVideoOn(!!next);
   }
 
   const [status, setStatus] = useState<'idle' | 'joining' | 'live' | 'ended'>('idle');
@@ -188,6 +208,13 @@ export default function LiveRoom() {
 
   const { width: winWidth } = useWindowDimensions();
   const wide = winWidth >= 900;
+  // A phone is the camera; anything else is the desk. Going by the device, not the
+  // screen width, so turning the phone sideways to film does not change its job.
+  const isPhone = typeof navigator !== 'undefined' && /Android.+Mobile|iPhone|iPod/i.test(navigator.userAgent ?? '');
+  const [modeChoice, setModeChoice] = useState<HostMode | null>(null);
+  const mode: HostMode = modeChoice ?? (isPhone ? 'camera' : 'desk');
+  const isCamera = isHost && mode === 'camera';
+  const isDesk = isHost && mode === 'desk';
   const [viewLot, setViewLot] = useState<LiveLot | null>(null);
 
   // Place a bid straight from the live screen so the viewer never leaves the video.
@@ -320,6 +347,33 @@ export default function LiveRoom() {
     queryClient.invalidateQueries({ queryKey: ['live-all-lots'] });
   }
 
+  // Switching what this device does releases whatever it had open.
+  function chooseMode(next: HostMode) {
+    setModeChoice(next);
+    hardStop(micTrackRef);
+    hardStop(camTrackRef);
+    setPreviewing(false);
+    setCameras([]); setMics([]); setCameraId(null); setMicId(null);
+    setMicOn(true); setCamOn(true); setError(null);
+  }
+
+  // Opens the camera and shows it here. A phone camera asks for the BACK camera first.
+  async function openCamera(AgoraRTC: any, id: string | null) {
+    const pick = id ? { cameraId: id } : mode === 'camera' ? { facingMode: 'environment' as const } : {};
+    const cam = await AgoraRTC.createCameraVideoTrack({ ...pick, encoderConfig: '720p_2' });
+    camTrackRef.current = cam;
+    cam.play(VIDEO_ID, { fit: 'contain', mirror: false });
+    const used = cam.getMediaStreamTrack?.()?.getSettings?.()?.deviceId;
+    if (used) setCameraId(used);
+    // A call or a locked screen takes the camera away from a phone.
+    cam.on?.('track-ended', () => {
+      if (mode !== 'camera') return;
+      stopCamera();
+      setError('The camera stopped (a phone call or a locked screen does this). Tap "Start filming" again.');
+    });
+    setPreviewing(true);
+  }
+
   // Host: list cameras/microphones (asks the browser for permission) and show a
   // local preview. A capture card or USB mixer appears here as just another device.
   async function setupDevices() {
@@ -327,20 +381,18 @@ export default function LiveRoom() {
     setError(null);
     try {
       const AgoraRTC = (await import('agora-rtc-sdk-ng')).default;
-      const cams = await AgoraRTC.getCameras();
-      const mcs = await AgoraRTC.getMicrophones();
-      setCameras(cams.map((d: any) => ({ deviceId: d.deviceId, label: d.label || 'Camera' })));
-      setMics(mcs.map((d: any) => ({ deviceId: d.deviceId, label: d.label || 'Microphone' })));
-      const camId = cameraId ?? cams[0]?.deviceId ?? null;
-      setCameraId(camId);
-      setMicId(micId ?? mcs[0]?.deviceId ?? null);
-      if (camId && !camTrackRef.current) {
-        const cam = await AgoraRTC.createCameraVideoTrack({ cameraId: camId, encoderConfig: '720p_2' });
-        camTrackRef.current = cam;
-        cam.play(VIDEO_ID, { fit: 'contain', mirror: false });
+      if (mode !== 'camera') {
+        const mcs = await AgoraRTC.getMicrophones();
+        setMics(mcs.map((d: any) => ({ deviceId: d.deviceId, label: d.label || 'Microphone' })));
+        setMicId(micId ?? mcs[0]?.deviceId ?? null);
+        if (!mcs.length) setError('No microphone found. Plug it in and press the button again.');
       }
-      setPreviewing(!!camTrackRef.current);
-      if (!cams.length) setError('No camera found. You can still go live with audio only.');
+      if (mode !== 'desk') {
+        const cams = await AgoraRTC.getCameras();
+        setCameras(cams.map((d: any) => ({ deviceId: d.deviceId, label: d.label || 'Camera' })));
+        if (cams.length && !camTrackRef.current) await openCamera(AgoraRTC, cameraId);
+        if (!cams.length) setError(mode === 'camera' ? 'No camera found on this device.' : 'No camera found. You can still go live with audio only.');
+      }
     } catch (e: any) {
       setError(friendlyMediaError(e?.message ?? 'Could not access the camera or microphone.'));
     }
@@ -372,34 +424,54 @@ export default function LiveRoom() {
     }, 15000);
 
     try {
-      const role = isHost ? 'publisher' : 'subscriber';
+      const role = isCamera ? 'camera' : isHost ? 'publisher' : 'subscriber';
+      setModeChoice(mode); // stays put even if the window is resized
       const { token, appId, uid } = await getAgoraToken(auctionId, role);
       const AgoraRTC = (await import('agora-rtc-sdk-ng')).default;
       AgoraRTC.setLogLevel(3); // warnings only
       const client: AgoraClient = AgoraRTC.createClient({ mode: 'live', codec: 'vp8' });
       clientRef.current = client;
 
-      // Viewers only ever play the auctioneer's stream (the fixed host uid);
-      // the auctioneer's own device never subscribes to anything.
-      if (!isHost) {
+      // Viewers play the auctioneer's sound and the camera picture. The auction
+      // desk only watches the phone camera (no sound, so no echo). The phone
+      // camera never plays anything.
+      if (!isHost || isDesk) {
+        const wanted = (uid: number, mediaType: string) =>
+          isDesk ? uid === CAMERA_UID && mediaType === 'video' : uid === HOST_UID || (uid === CAMERA_UID && mediaType === 'video');
         client.on('user-published', async (user: any, mediaType: string) => {
-          if (Number(user.uid) !== HOST_UID) return;
+          const from = Number(user.uid);
+          if (!wanted(from, mediaType)) return;
           await client.subscribe(user, mediaType);
           if (mediaType === 'audio') { user.audioTrack?.play(); remoteAudioRef.current.add(user.audioTrack); }
-          if (mediaType === 'video') {
-            remoteVideoRef.current = user.videoTrack;
-            user.videoTrack?.play(VIDEO_ID, { fit: 'contain' });
-            setRemoteVideoOn(true);
-          }
+          if (mediaType === 'video') { remoteVideosRef.current.set(from, user.videoTrack); showRemoteVideo(); }
         });
         client.on('user-unpublished', (user: any, mediaType: string) => {
-          if (Number(user.uid) !== HOST_UID) return;
+          const from = Number(user.uid);
+          if (!wanted(from, mediaType)) return;
           if (mediaType === 'audio') { user.audioTrack?.stop(); remoteAudioRef.current.delete(user.audioTrack); }
-          if (mediaType === 'video') { user.videoTrack?.stop(); remoteVideoRef.current = null; setRemoteVideoOn(false); }
+          if (mediaType === 'video') { remoteVideosRef.current.delete(from); showRemoteVideo(); }
         });
         client.on('user-left', (user: any) => {
-          if (Number(user.uid) !== HOST_UID) return;
+          const from = Number(user.uid);
+          if (from !== HOST_UID && from !== CAMERA_UID) return;
+          if (from === HOST_UID) {
+            remoteAudioRef.current.forEach((track) => track?.stop());
+            remoteAudioRef.current.clear();
+          }
+          remoteVideosRef.current.delete(from);
+          showRemoteVideo();
+        });
+      }
+      if (isHost) {
+        // Two devices opened in the same role knock each other off.
+        client.on('connection-state-change', (cur: string, _prev: string, reason?: string) => {
+          if (cur !== 'DISCONNECTED' || reason === 'LEAVE' || clientRef.current !== client) return;
+          hardStop(micTrackRef);
+          hardStop(camTrackRef);
           stopRemoteMedia();
+          setPreviewing(false);
+          setStatus('idle');
+          setError('This device was disconnected. If another phone or laptop is open in the same role, close it there, then start again here.');
         });
       }
 
@@ -416,22 +488,28 @@ export default function LiveRoom() {
       await client.setClientRole(isHost ? 'host' : 'audience');
       await client.join(appId || APP_ID, auctionId, token, uid);
 
-      if (isHost) {
-        const mic = await AgoraRTC.createMicrophoneAudioTrack({ ...(micId ? { microphoneId: micId } : {}), encoderConfig: 'music_standard' });
-        micTrackRef.current = mic;
-        const tracks = [mic];
-        if (!camTrackRef.current) {
-          try {
-            const cam = await AgoraRTC.createCameraVideoTrack({ cameraId: cameraId ?? undefined, encoderConfig: '720p_2' });
-            camTrackRef.current = cam;
-            cam.play(VIDEO_ID, { fit: 'contain', mirror: false });
-            setPreviewing(true);
-          } catch (e: any) {
-            setError(`Camera could not start, so you are broadcasting audio only. ${friendlyMediaError(e?.message ?? '')}`);
-          }
+      if (isCamera) {
+        if (!camTrackRef.current) await openCamera(AgoraRTC, cameraId);
+        await client.publish([camTrackRef.current]);
+      } else if (isHost) {
+        const tracks: any[] = [];
+        try {
+          const mic = await AgoraRTC.createMicrophoneAudioTrack({ ...(micId ? { microphoneId: micId } : {}), encoderConfig: 'music_standard' });
+          micTrackRef.current = mic;
+          tracks.push(mic);
+        } catch (e: any) {
+          if (!isDesk) throw e;
+          // The auction buttons must work even if the microphone does not.
+          setError(`Microphone could not start, so clients hear NO SOUND from this laptop. ${friendlyMediaError(e?.message ?? '')}`);
         }
-        if (camTrackRef.current) tracks.push(camTrackRef.current);
-        await client.publish(tracks);
+        if (!isDesk) {
+          if (!camTrackRef.current) {
+            try { await openCamera(AgoraRTC, cameraId); }
+            catch (e: any) { setError(`Camera could not start, so you are broadcasting audio only. ${friendlyMediaError(e?.message ?? '')}`); }
+          }
+          if (camTrackRef.current) tracks.push(camTrackRef.current);
+        }
+        if (tracks.length) await client.publish(tracks);
         await markSessionLive(auctionId, session.user.id);
       }
       clearTimeout(timeoutHandle);
@@ -439,12 +517,25 @@ export default function LiveRoom() {
     } catch (e: any) {
       clearTimeout(timeoutHandle);
       hardStop(micTrackRef);
+      clientRef.current?.leave().catch(() => {});
       setError(friendlyMediaError(e.message ?? 'Failed to join'));
       setStatus('idle');
     }
   }
 
+  // The phone stops filming. This never ends the auction.
+  async function stopCamera() {
+    const client = clientRef.current;
+    clientRef.current = null;
+    try { if (client && camTrackRef.current) await client.unpublish([camTrackRef.current]); } catch {}
+    hardStop(camTrackRef);
+    setPreviewing(false);
+    setStatus('idle');
+    try { await client?.leave(); } catch {}
+  }
+
   async function leave() {
+    if (isCamera) { await stopCamera(); return; }
     const published = [micTrackRef.current, camTrackRef.current].filter(Boolean);
     if (isHost && clientRef.current && published.length) {
       try { await clientRef.current.unpublish(published); } catch {}
@@ -519,12 +610,45 @@ export default function LiveRoom() {
     };
   }, []);
 
-  const hasVideo = isHost ? previewing : remoteVideoOn;
-  const placeholderText = isHost
-    ? 'Your camera preview appears here. Tap "Set up camera and microphone" below.'
-    : status === 'live'
-      ? 'Waiting for the auctioneer’s video...'
-      : 'The auctioneer’s video appears here once you join.';
+  // When the desk ends the auction, the phone stops filming by itself.
+  const lastSessionStatus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const was = lastSessionStatus.current;
+    lastSessionStatus.current = sessionInfo?.status;
+    if (isCamera && was === 'live' && sessionInfo?.status === 'ended' && status === 'live') {
+      stopCamera();
+      setError('The auction has ended, so the camera was stopped.');
+    }
+  }, [isCamera, sessionInfo?.status, status]);
+
+  // Keep the filming phone's screen on; a sleeping phone stops the picture.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !isCamera || status !== 'live') return;
+    let lock: any = null;
+    let done = false;
+    const request = async () => {
+      try {
+        const l = await (navigator as any).wakeLock?.request('screen');
+        if (done) l?.release(); else lock = l;
+      } catch {}
+    };
+    const onShow = () => { if (document.visibilityState === 'visible') request(); };
+    request();
+    document.addEventListener('visibilitychange', onShow);
+    return () => {
+      done = true;
+      document.removeEventListener('visibilitychange', onShow);
+      lock?.release?.().catch(() => {});
+    };
+  }, [isCamera, status]);
+
+  // The host sees their own camera, except the desk, which watches the phone's.
+  const hasVideo = isHost && !isDesk ? previewing : remoteVideoOn;
+  const placeholderText = isDesk
+    ? status === 'live'
+      ? 'No picture from the phone yet. On the phone, open this auction and tap "Start filming".'
+      : 'The phone camera picture appears here after you start the session.'
+    : 'The camera preview appears here.';
 
   // Auctioneer-side pieces: the lot console and the running order of all lots.
   async function goToLot(l: LiveLot) {
@@ -844,19 +968,29 @@ export default function LiveRoom() {
         </ScrollView>
       ) : (
       <ScrollView style={s.bodyFull} contentContainerStyle={[s.bodyContent, { maxWidth: 1600, width: '100%', alignSelf: 'center' }]}>
-        <View style={wide ? s.wideRow : undefined}>
-          <View style={wide ? s.colMain : undefined}>
+        <View style={wide && !isCamera ? s.wideRow : undefined}>
+          <View style={wide && !isCamera ? s.colMain : undefined}>
             <View style={s.liveRow}>
               {status === 'live' ? (
                 <>
                   <View style={s.liveDot} />
-                  <Text style={[s.liveTxt, { color: '#C8261F', fontSize: 15 }]}>ON AIR</Text>
+                  <Text style={[s.liveTxt, { color: '#C8261F', fontSize: 15 }]}>{isCamera ? 'FILMING' : 'ON AIR'}</Text>
                   <Text style={s.liveTitle} numberOfLines={1}>{sessionInfo?.title ?? ''}</Text>
                 </>
               ) : (
-                <Text style={s.liveTitle} numberOfLines={1}>{sessionInfo?.title ?? 'Live auction'} · not on air yet</Text>
+                <Text style={s.liveTitle} numberOfLines={1}>{sessionInfo?.title ?? 'Live auction'} · {isCamera ? 'camera off' : 'not on air yet'}</Text>
               )}
             </View>
+
+            {isCamera && status === 'live' && !sessionIsLive && (
+              <View style={[s.errorBox, { backgroundColor: '#FFF1E6', borderColor: C.orange }]}>
+                <Text style={[s.errorTxt, { color: C.ink, fontSize: 15 }]}>Waiting for the laptop to press "Start live session". Clients cannot see the picture yet.</Text>
+              </View>
+            )}
+
+            {isCamera && sessionIsLive && currentLot && (
+              <Text style={[s.hH, { marginBottom: 8 }]}>Film this now: Lot {lotNumber} · {currentLot.title}</Text>
+            )}
 
             {/* Live video. The first View stays childless: Agora injects the <video> into it. */}
             <View style={[s.videoWrap, !wide && s.videoWrapFull]}>
@@ -877,22 +1011,41 @@ export default function LiveRoom() {
             {status === 'idle' && (
               <View style={s.hPanel}>
                 <Text style={s.hStep}>STEP 1</Text>
-                <Text style={s.hH}>Choose your camera and microphone</Text>
+                <Text style={s.hH}>What is this device?</Text>
+                <View style={{ gap: 8, marginTop: 10 }}>
+                  {HOST_MODES.map((m) => (
+                    <Pressable key={m.id} onPress={() => chooseMode(m.id)} style={[s.modeBtn, mode === m.id && s.modeBtnOn]}>
+                      <Text style={[s.modeTitle, mode === m.id && { color: '#fff' }]}>{m.title}</Text>
+                      <Text style={[s.modeHint, mode === m.id && { color: '#E8F1EF' }]}>{m.hint}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+
+                <Text style={[s.hStep, { marginTop: 26 }]}>STEP 2</Text>
+                <Text style={s.hH}>{mode === 'desk' ? 'Choose the microphone' : mode === 'camera' ? 'Check the back camera' : 'Choose your camera and microphone'}</Text>
                 <Pressable onPress={setupDevices} style={s.hOutline}>
-                  <Text style={s.hOutlineTxt}>{cameras.length || mics.length ? 'Refresh the list' : 'Turn on camera and microphone'}</Text>
+                  <Text style={s.hOutlineTxt}>{cameras.length || mics.length ? 'Refresh the list' : mode === 'desk' ? 'Turn on the microphone' : mode === 'camera' ? 'Turn on the camera' : 'Turn on camera and microphone'}</Text>
                 </Pressable>
                 {cameras.length > 0 && <DevicePicker label="CAMERA" devices={cameras} value={cameraId} onPick={pickCamera} />}
                 {mics.length > 0 && <DevicePicker label="MICROPHONE" devices={mics} value={micId} onPick={pickMic} />}
 
-                <Text style={[s.hStep, { marginTop: 26 }]}>STEP 2</Text>
-                <Text style={s.hH}>Go on air</Text>
-                <Text style={s.hP}>Clients see the auction go live the moment you press the button. Wear headphones so the microphone does not pick up the speakers.</Text>
+                <Text style={[s.hStep, { marginTop: 26 }]}>STEP 3</Text>
+                <Text style={s.hH}>{isCamera ? 'Start filming' : 'Go on air'}</Text>
+                <Text style={s.hP}>
+                  {mode === 'desk'
+                    ? 'Clients see the auction go live the moment you press the button. Then tap "Start filming" on the phone.'
+                    : mode === 'camera'
+                      ? 'Hold the phone sideways, keep this page open and switch on Do Not Disturb. The laptop starts and ends the auction.'
+                      : 'Clients see the auction go live the moment you press the button. Wear headphones so the microphone does not pick up the speakers.'}
+                </Text>
                 <Pressable onPress={join} style={s.hStart}>
-                  <Text style={s.hStartTxt}>Start live session</Text>
+                  <Text style={s.hStartTxt}>{isCamera ? 'Start filming' : 'Start live session'}</Text>
                 </Pressable>
-                <Pressable onPress={openTv} style={[s.hOutline, { marginTop: 12 }]}>
-                  <Text style={s.hOutlineTxt}>Open the TV screen for the hall</Text>
-                </Pressable>
+                {!isCamera && (
+                  <Pressable onPress={openTv} style={[s.hOutline, { marginTop: 12 }]}>
+                    <Text style={s.hOutlineTxt}>Open the TV screen for the hall</Text>
+                  </Pressable>
+                )}
                 <Pressable onPress={() => router.replace('/(tabs)/profile')} style={[s.hOutline, { marginTop: 12 }]}>
                   <Text style={s.hOutlineTxt}>← Back to profile</Text>
                 </Pressable>
@@ -902,14 +1055,26 @@ export default function LiveRoom() {
             {status === 'joining' && (
               <View style={s.hPanel}>
                 <ActivityIndicator color={C.orange} />
-                <Text style={[s.hP, { textAlign: 'center', marginTop: 8 }]}>Going on air…</Text>
+                <Text style={[s.hP, { textAlign: 'center', marginTop: 8 }]}>{isCamera ? 'Starting the camera…' : 'Going on air…'}</Text>
               </View>
             )}
 
-            {status === 'live' && (
+            {status === 'live' && isCamera && (
+              <View style={s.hPanel}>
+                <Text style={s.hP}>Picture only. Hold the phone sideways and keep this page open. The sound and the auction buttons are on the laptop.</Text>
+                {cameras.length > 1 && <DevicePicker label="CAMERA" devices={cameras} value={cameraId} onPick={pickCamera} />}
+                <Pressable onPress={stopCamera} style={[s.hOutline, { marginTop: 14 }]}>
+                  <Text style={s.hOutlineTxt}>Stop filming</Text>
+                </Pressable>
+              </View>
+            )}
+
+            {status === 'live' && !isCamera && (
               <View style={s.hPanel}>
                 <Text style={s.hP}>
-                  {`${micOn ? 'Microphone on' : 'Microphone muted'} · ${camTrackRef.current ? (camOn ? 'Camera on' : 'Camera off') : 'No camera (audio only)'}`}
+                  {`${micTrackRef.current ? (micOn ? 'Microphone on' : 'Microphone muted') : 'NO MICROPHONE'} · ${isDesk
+                    ? (remoteVideoOn ? 'Phone camera connected' : 'Waiting for the phone camera')
+                    : camTrackRef.current ? (camOn ? 'Camera on' : 'Camera off') : 'No camera (audio only)'}`}
                 </Text>
                 <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap', marginTop: 10 }}>
                   <Pressable onPress={toggleMic} style={[s.hCtl, !micOn && s.hCtlOff]}>
@@ -930,11 +1095,11 @@ export default function LiveRoom() {
               </View>
             )}
 
-            {!wide && hostConsoleEl}
-            {!wide && hostLotsEl}
+            {!wide && !isCamera && hostConsoleEl}
+            {!wide && !isCamera && hostLotsEl}
           </View>
 
-          {wide && (
+          {wide && !isCamera && (
             <View style={s.colSide}>
               {hostConsoleEl}
               {hostLotsEl}
@@ -961,6 +1126,10 @@ const s = StyleSheet.create({
   videoPlaceholder: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center', padding: 20, pointerEvents: 'none' },
   videoPlaceholderTxt: { color: 'rgba(255,255,255,0.55)', fontSize: 14, textAlign: 'center', lineHeight: 20 },
   setupBox: { marginBottom: 18 },
+  modeBtn: { borderWidth: 2, borderColor: C.ink, borderRadius: 14, paddingVertical: 12, paddingHorizontal: 14 },
+  modeBtnOn: { backgroundColor: C.ink },
+  modeTitle: { color: C.ink, fontSize: 17, fontWeight: '900' },
+  modeHint: { color: '#4A6170', fontSize: 14, marginTop: 2 },
   pickerLabel: { color: C.sub, fontSize: 12.5, fontWeight: '800', letterSpacing: 1.2, marginBottom: 6 },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   chip: { borderWidth: 1.5, borderColor: C.line, backgroundColor: '#fff', borderRadius: 99, paddingHorizontal: 14, paddingVertical: 9, maxWidth: '100%' },
